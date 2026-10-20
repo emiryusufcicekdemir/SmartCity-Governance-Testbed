@@ -1,0 +1,10 @@
+# Loglar ve Çıktı Dosyaları
+run_*.json
+*.csv
+*.pdf
+
+# Python ve Sistem Dosyaları
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/

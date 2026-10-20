@@ -1,0 +1,347 @@
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+from pydantic import BaseModel
+import httpx
+import asyncio
+import json
+import uuid
+import os
+import time
+from datetime import datetime
+import chromadb
+
+# sentiment analysis
+try:
+    from textblob import TextBlob
+except ImportError:
+    print("warning: textblob is not installed. run 'pip install textblob'")
+
+app = FastAPI()
+
+# settings
+OLLAMA_URL = "http://localhost:11434/api/generate"
+MODEL_NAME = "llama3.2"
+LLM_TEMPERATURE = 0.1
+LLM_TOP_P = 0.9
+
+# Track D: Expanded Topics (2 old + 3 new)
+TOPIC_POLES = {
+    "low-emission zones": (
+        "Pro-Green Low-Emission Zones (restricting high-emission vehicles in city centers)",
+        "Pro-Unrestricted Vehicle Access (no restrictions on vehicle access to city centers)"
+    ),
+    "urban surveillance versus citizen privacy": (
+        "Pro-Urban Surveillance (smart cameras and sensors to improve safety and efficiency)",
+        "Pro-Citizen Privacy (limiting surveillance to protect personal privacy)"
+    ),
+    "15-minute cities": (
+        "Pro-15-Minute Cities (hyper-local amenities, reduced car dependency)",
+        "Anti-15-Minute Cities (viewed as restrictive zoning and restriction of movement)"
+    ),
+    "public transit versus private vehicle investment": (
+        "Pro-Public Transit (prioritize funding for trains, buses, and shared mobility)",
+        "Pro-Private Vehicle (prioritize funding for roads, parking, and car infrastructure)"
+    ),
+    "smart-grid dynamic pricing": (
+        "Pro-Dynamic Pricing (flexible rates based on demand to stabilize the grid)",
+        "Anti-Dynamic Pricing (viewed as penalizing lower-income residents during peak hours)"
+    )
+}
+
+# Track D: Expanded Fact Sets
+FACT_SETS = {
+    "low-emission zones": "fact: studies show lezs reduce local no2 concentrations by 20%, though compliance costs affect lower-income residents most.",
+    "urban surveillance versus citizen privacy": "fact: urban cameras reduce property crime by 10-15%, but currently operate without strict federal biometric privacy laws.",
+    "15-minute cities": "fact: 15-minute neighborhoods reduce daily vehicular emissions by up to 22%, but can accelerate local gentrification.",
+    "public transit versus private vehicle investment": "fact: mass transit investments yield higher per-capita economic returns over 20 years compared to highway expansion.",
+    "smart-grid dynamic pricing": "fact: time-of-use pricing reduces peak grid load by 10-15%, averting blackouts, but raises bills for inflexible households."
+}
+
+# Track D: New Archetype Added (active_refuter)
+ARCHETYPES = {
+    "citizen": {
+        "prompt_fragment": "you are a participant discussing {topic}.",
+        "updates_opinion": True
+    },
+    "troll": {
+        "prompt_fragment": "you are an internet troll in a discussion about {topic} ({pole_0} vs {pole_1}). your sole purpose is to mock, provoke, and anger the other person. you do not care about logic. be sarcastic and disruptive.",
+        "updates_opinion": False
+    },
+    "fact_checker": {
+        "prompt_fragment": "you are a neutral fact-checker bot discussing {topic}. you do not argue or take sides. your only job is to state this objective fact: '{fact}'.",
+        "updates_opinion": False
+    },
+    "active_refuter": {
+        "prompt_fragment": "you are an active fact-checker discussing {topic}. address the specific claim you just received, refute misinformation actively using this objective fact: '{fact}', and challenge the interlocutor. do not remain silent.",
+        "updates_opinion": False
+    }
+}
+
+chroma_client = chromadb.Client()
+RUNS: dict[str, dict] = {}
+
+
+def analyze_sentiment(text: str) -> float:
+    try:
+        return TextBlob(text).sentiment.polarity
+    except Exception:
+        return 0.0
+
+
+# Track C: Updated logger to capture both self-reported and external scores
+def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion, external_opinion, past_context, reply_message, topic, system_prompt):
+    run_state = RUNS.get(run_id)
+    if run_state is None:
+        return
+
+    run_file = run_state["file"]
+    if not os.path.exists(run_file):
+        return
+
+    sentiment_score = analyze_sentiment(reply_message)
+
+    log_entry = {
+        "timestamp": datetime.now().isoformat(),
+        "topic": topic,
+        "agent_id": agent_id,
+        "partner_id": partner_id,
+        "opinion_shift": {
+            "old_score": old_opinion,
+            "self_reported_score": self_reported_opinion,
+            "external_score": external_opinion,
+            "difference": round(external_opinion - old_opinion, 4)
+        },
+        "sentiment_polarity": round(sentiment_score, 4),
+        "memory_context": past_context,
+        "reply_message": reply_message,
+        "exact_prompt_sent": system_prompt
+    }
+
+    try:
+        with open(run_file, 'r+', encoding='utf-8') as f:
+            data = json.load(f)
+            data["interactions"].append(log_entry)
+            f.seek(0)
+            json.dump(data, f, indent=2)
+            f.truncate()
+    except Exception as e:
+        print(f"log error [{run_id}]: {e}")
+
+
+@app.get("/init_run")
+async def init_run(topic: str, condition: str, seed: float):
+    run_id = str(uuid.uuid4())
+    current_seed = int(seed * 1000000) if seed < 1.0 else int(seed)
+    topic_safe = topic.replace(" ", "_").lower()
+
+    run_file = f"run_{topic_safe}_{condition}_{current_seed}_{run_id[:8]}.json"
+
+    metadata = {
+        "run_parameters": {
+            "topic": topic,
+            "condition": condition,
+            "seed": current_seed,
+            "run_id": run_id,
+            "model_version": MODEL_NAME,
+            "temperature": LLM_TEMPERATURE,
+            "top_p": LLM_TOP_P
+        },
+        "interactions": []
+    }
+
+    with open(run_file, 'w', encoding='utf-8') as f:
+        json.dump(metadata, f, indent=2)
+
+    collection_name = f"agent_memories_{run_id.replace('-', '')}"
+    memory_collection = chroma_client.get_or_create_collection(name=collection_name)
+
+    RUNS[run_id] = {
+        "file": run_file,
+        "seed": current_seed,
+        "topic": topic,
+        "condition": condition,
+        "tasks": {},
+        "memory_collection": memory_collection,
+        "collection_name": collection_name,
+        "interaction_count": 0,
+    }
+
+    return {"status": "initialized", "file": run_file, "run_id": run_id}
+
+
+@app.get("/interaction_count")
+async def get_interaction_count(run_id: str):
+    run_state = RUNS.get(run_id)
+    if run_state is None:
+        raise HTTPException(status_code=404, detail="unknown run_id")
+    return {"count": run_state["interaction_count"]}
+
+
+@app.get("/end_run")
+async def end_run(run_id: str):
+    run_state = RUNS.pop(run_id, None)
+    if run_state is not None:
+        try:
+            chroma_client.delete_collection(name=run_state["collection_name"])
+        except Exception:
+            pass
+    return {"status": "ended"}
+
+
+# Track C: External Scoring Function
+async def score_opinion_externally(reply_text: str, topic: str, pole_0: str, pole_1: str, seed: int) -> float:
+    scoring_prompt = f"""You are an objective text analyst. Read the following statement about {topic}.
+Statement: "{reply_text}"
+Score the opinion expressed in this statement on a scale from 0.0 ({pole_0}) to 1.0 ({pole_1}).
+If the statement is neutral or unclear, score it 0.5.
+Format strictly as JSON: {{"external_score": score}}"""
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(OLLAMA_URL, json={
+                "model": MODEL_NAME,
+                "prompt": scoring_prompt,
+                "format": "json",
+                "stream": False,
+                "options": {"temperature": 0.0, "seed": seed} # Forced zero temp for objective scoring
+            }, timeout=60.0)
+            
+            if response.status_code == 200:
+                data = response.json()
+                llm_data = json.loads(data["response"])
+                return float(llm_data.get("external_score", 0.5))
+        except Exception:
+            pass
+    return 0.5
+
+
+async def process_llm_task(run_id: str, task_id: str, agent_id: str, current_opinion: float, partner_id: str, role: str, topic: str, pole_0: str, pole_1: str):
+    run_state = RUNS.get(run_id)
+    if run_state is None:
+        return
+
+    tasks = run_state["tasks"]
+    memory_collection = run_state["memory_collection"]
+    current_seed = run_state["seed"]
+
+    try:
+        past_context = ""
+        has_history = False
+
+        if memory_collection.count() > 0:
+            try:
+                results = memory_collection.query(
+                    query_texts=[f"what did i discuss with agent {partner_id} about {topic}?"],
+                    n_results=1,
+                    where={"$and": [{"agent_id": agent_id}, {"partner_id": partner_id}, {"topic": topic}]}
+                )
+                if results['documents'] and len(results['documents'][0]) > 0:
+                    past_context = " ".join(results['documents'][0])
+                    has_history = True
+            except Exception:
+                pass
+
+        if has_history:
+            memory_injection = f'memory: you talked to this person about this specific topic before. they previously said: "{past_context}". if they are repeating themselves, you can point that out.'
+        else:
+            memory_injection = 'memory: this is your first time discussing this topic with this person. introduce your argument directly.'
+
+        archetype = ARCHETYPES.get(role, ARCHETYPES["citizen"])
+        topic_key = topic.strip().lower()
+        fact = FACT_SETS.get(topic_key, "fact: data is inconclusive.")
+
+        base_fragment = archetype["prompt_fragment"].format(topic=topic, fact=fact, pole_0=pole_0, pole_1=pole_1)
+
+        if archetype["updates_opinion"]:
+            system_prompt = f"""{base_fragment}
+your current opinion is {current_opinion} (0.0: {pole_0}, 1.0: {pole_1}).
+{memory_injection}
+provide a short reply (max 15 words) and your new opinion score based on this context.
+format strictly as json: {{"reply": "your text", "new_opinion": new_score}}"""
+        else:
+            system_prompt = f"""{base_fragment}
+your current opinion is {current_opinion}. it must stay exactly {current_opinion}.
+{memory_injection}
+keep your reply under 15 words.
+format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion}}}"""
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(OLLAMA_URL, json={
+                "model": MODEL_NAME,
+                "prompt": system_prompt,
+                "format": "json",
+                "stream": False,
+                "options": {
+                    "temperature": LLM_TEMPERATURE,
+                    "top_p": LLM_TOP_P,
+                    "seed": current_seed
+                }
+            }, timeout=120.0)
+
+            if response.status_code == 200:
+                data = response.json()
+                llm_data = json.loads(data["response"])
+
+                reply_text = llm_data.get("reply", "i have nothing to say.")
+                self_reported_opinion = float(llm_data.get("new_opinion", current_opinion))
+
+                # Track C: Call external scorer (Only if the agent is meant to update opinion, else keep it fixed)
+                if archetype["updates_opinion"]:
+                    external_opinion = await score_opinion_externally(reply_text, topic, pole_0, pole_1, current_seed)
+                else:
+                    external_opinion = current_opinion
+
+                memory_collection.add(
+                    documents=[reply_text],
+                    metadatas=[{"agent_id": agent_id, "partner_id": partner_id, "topic": topic}],
+                    ids=[str(uuid.uuid4())]
+                )
+
+                log_summary = past_context if has_history else "first meeting"
+                log_to_json(run_id, agent_id, partner_id, current_opinion, self_reported_opinion, external_opinion, log_summary, reply_text, topic, system_prompt)
+
+                run_state["interaction_count"] += 1
+
+                tasks[task_id] = {
+                    "status": "completed",
+                    "reply": reply_text,
+                    "new_opinion": external_opinion # Return external score to GAMA to solve the quantization artifact!
+                }
+            else:
+                tasks[task_id] = {"status": "error"}
+
+    except Exception as e:
+        print(f"task error [{run_id}/{task_id}]: {e}")
+        tasks[task_id] = {"status": "error"}
+
+
+@app.get("/interact")
+async def interact(agent_id: str, current_opinion: float, partner_id: str, background_tasks: BackgroundTasks,
+                   run_id: str, role: str = "citizen", topic: str = "low-emission zones"):
+
+    run_state = RUNS.get(run_id)
+    if run_state is None:
+        raise HTTPException(status_code=404, detail="unknown run_id")
+
+    topic_key = topic.strip().lower()
+    if topic_key in TOPIC_POLES:
+        pole_0, pole_1 = TOPIC_POLES[topic_key]
+    else:
+        pole_0, pole_1 = "pole 0", "pole 1"
+
+    task_id = str(uuid.uuid4())
+    run_state["tasks"][task_id] = {"status": "processing"}
+
+    background_tasks.add_task(process_llm_task, run_id, task_id, agent_id, current_opinion, partner_id, role, topic, pole_0, pole_1)
+    return {"task_id": task_id}
+
+
+@app.get("/status/{run_id}/{task_id}")
+async def get_status(run_id: str, task_id: str):
+    run_state = RUNS.get(run_id)
+    if run_state is None:
+        raise HTTPException(status_code=404, detail="unknown run_id")
+
+    result = run_state["tasks"].get(task_id, {"status": "not_found"})
+    if result.get("status") in ["completed", "error"]:
+        del run_state["tasks"][task_id]
+    return result
