@@ -23,7 +23,7 @@ MODEL_NAME = "llama3.2"
 LLM_TEMPERATURE = 0.1
 LLM_TOP_P = 0.9
 
-# Track D: Expanded Topics (2 old + 3 new)
+#  Topics
 TOPIC_POLES = {
     "low-emission zones": (
         "Pro-Green Low-Emission Zones (restricting high-emission vehicles in city centers)",
@@ -47,7 +47,7 @@ TOPIC_POLES = {
     )
 }
 
-# Track D: Expanded Fact Sets
+# Expanded Fact Sets
 FACT_SETS = {
     "low-emission zones": "fact: studies show lezs reduce local no2 concentrations by 20%, though compliance costs affect lower-income residents most.",
     "urban surveillance versus citizen privacy": "fact: urban cameras reduce property crime by 10-15%, but currently operate without strict federal biometric privacy laws.",
@@ -56,7 +56,7 @@ FACT_SETS = {
     "smart-grid dynamic pricing": "fact: time-of-use pricing reduces peak grid load by 10-15%, averting blackouts, but raises bills for inflexible households."
 }
 
-# Track D: New Archetype Added (active_refuter)
+# Archetypes
 ARCHETYPES = {
     "citizen": {
         "prompt_fragment": "you are a participant discussing {topic}.",
@@ -87,7 +87,7 @@ def analyze_sentiment(text: str) -> float:
         return 0.0
 
 
-# Track C: Updated logger to capture both self-reported and external scores
+# Updated logger to capture both self-reported and external scores
 def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion, external_opinion, past_context, reply_message, topic, system_prompt):
     run_state = RUNS.get(run_id)
     if run_state is None:
@@ -187,7 +187,7 @@ async def end_run(run_id: str):
     return {"status": "ended"}
 
 
-# Track C: External Scoring Function
+# External Scoring Function
 async def score_opinion_externally(reply_text: str, topic: str, pole_0: str, pole_1: str, seed: int) -> float:
     scoring_prompt = f"""You are an objective text analyst. Read the following statement about {topic}.
 Statement: "{reply_text}"
@@ -304,7 +304,7 @@ format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion
                 tasks[task_id] = {
                     "status": "completed",
                     "reply": reply_text,
-                    "new_opinion": external_opinion # Return external score to GAMA to solve the quantization artifact!
+                    "new_opinion": external_opinion # Return external score to GAMA to solve the quantization artifact
                 }
             else:
                 tasks[task_id] = {"status": "error"}
