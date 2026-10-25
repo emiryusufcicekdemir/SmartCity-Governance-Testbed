@@ -2,7 +2,7 @@ model smart_city_policy
 
 global {
 
-    int number_of_agents <- 50; 
+    int number_of_agents <- 50;
     string network_topology <- "Scale-Free";
 
     // ui parameters for topic selection
@@ -11,7 +11,7 @@ global {
 
     list<string> debate_topics;
     string api_url <- "http://127.0.0.1:8000";
-    
+
     // active_moderator condition
     string simulation_condition <- "trolls" among: ["control", "trolls", "moderator", "active_moderator"];
 
@@ -25,6 +25,15 @@ global {
     int total_completed_interactions <- 0;
 
     string current_run_id <- "";
+
+    // Guards the one-time /end_run call below. Without this, the backend
+    // keeps this run's Chroma memory collection and interaction buffer in
+    // RAM forever once the run finishes, because nothing ever told it the
+    // run was done. Across a 400-run batch that memory never gets freed
+    // and the backend process (and/or the machine) eventually runs out of
+    // RAM and dies - which is almost certainly what happened at run 43
+    // last time, not a stray keypress.
+    bool run_ended <- false;
 
     init {
 
@@ -40,6 +49,7 @@ global {
         }
 
         total_completed_interactions <- 0;
+        run_ended <- false;
 
         // 5 urban policy topics
         if (topic_selection = "random from list") {
@@ -126,9 +136,19 @@ global {
         } catch { }
     }
 
-    reflex stop_simulation when: (total_completed_interactions >= 500) {
-        write "Target number of interactions reached: " + string(total_completed_interactions);
-        write "Simulation iteration finished, moving to next...";
+    // Fires exactly once per run, the first cycle the target is reached.
+    // Tells the backend this run is finished so it can drop the run's
+    // Chroma collection and interaction buffer from memory. This is what
+    // actually keeps a long batch (e.g. 400 runs) from slowly eating all
+    // available RAM and crashing partway through.
+    reflex end_run_on_completion when: (total_completed_interactions >= 500) and not run_ended and (current_run_id != "") {
+        run_ended <- true;
+        try {
+            map<string, unknown> response <- json_file(api_url + "/end_run?run_id=" + current_run_id).contents;
+            write "Target reached (" + string(total_completed_interactions) + " interactions). Backend run state freed, run_id=" + current_run_id;
+        } catch {
+            write "warning: could not reach /end_run for run_id=" + current_run_id + " - backend memory for this run was not freed.";
+        }
     }
 }
 
@@ -160,7 +180,7 @@ species citizen {
         } else if (role = "fact_checker") {
             draw cross(3.5, 1.0) color: current_color border: #darkgreen;
             draw "MOD" at: {location.x - 2, location.y + 3.5} color: #darkgreen font: font("Helvetica", 10, #bold);
-        } else if (role = "active_refuter") { 
+        } else if (role = "active_refuter") {
             draw rectangle(3.5,5.5) color: current_color border: #darkblue;
             draw "ACT_MOD" at: {location.x - 2, location.y + 3.5} color: #darkblue font: font("Helvetica", 10, #bold);
         } else {
@@ -296,7 +316,7 @@ experiment RobustnessCheck type: batch repeat: 20 keep_seed: false
 
     parameter "Simulation Condition:" var: simulation_condition among: ["control", "trolls", "moderator", "active_moderator"];
     parameter "Debate Topic Mode:" var: topic_selection among: [
-        "low-emission zones", 
+        "low-emission zones",
         "urban surveillance versus citizen privacy",
         "15-minute cities",
         "public transit versus private vehicle investment",

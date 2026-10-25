@@ -23,7 +23,7 @@ MODEL_NAME = "llama3.2"
 LLM_TEMPERATURE = 0.1
 LLM_TOP_P = 0.9
 
-#  Topics
+# Topics
 TOPIC_POLES = {
     "low-emission zones": (
         "Pro-Green Low-Emission Zones (restricting high-emission vehicles in city centers)",
@@ -76,8 +76,30 @@ ARCHETYPES = {
     }
 }
 
+# per-run state, nothing shared across concurrent runs
 chroma_client = chromadb.Client()
 RUNS: dict[str, dict] = {}
+
+# SHARED HTTP CLIENT
+# The previous version opened a brand new httpx.AsyncClient() (new TCP
+# connection) for *every single* LLM call. With 400 runs x ~500
+# interactions x up to 2 LLM calls each, that is up to ~400,000 connection
+# setups/teardowns. A single shared, connection-pooled client removes that
+# overhead entirely and never changes the content of a single prompt or
+# response - it is a pure speed/stability fix.
+http_client: httpx.AsyncClient | None = None
+
+
+@app.on_event("startup")
+async def _startup():
+    global http_client
+    http_client = httpx.AsyncClient(timeout=120.0)
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    if http_client is not None:
+        await http_client.aclose()
 
 
 def analyze_sentiment(text: str) -> float:
@@ -87,14 +109,9 @@ def analyze_sentiment(text: str) -> float:
         return 0.0
 
 
-# Updated logger to capture both self-reported and external scores
 def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion, external_opinion, past_context, reply_message, topic, system_prompt):
     run_state = RUNS.get(run_id)
     if run_state is None:
-        return
-
-    run_file = run_state["file"]
-    if not os.path.exists(run_file):
         return
 
     sentiment_score = analyze_sentiment(reply_message)
@@ -116,13 +133,24 @@ def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion
         "exact_prompt_sent": system_prompt
     }
 
+    # Keep the growing interaction list in memory (run_state["interactions"])
+    # instead of re-reading the whole file from disk on every single call.
+    # The old version did a full read -> parse -> append -> rewrite for
+    # EVERY interaction, which means the Nth interaction of a run re-read
+    # and re-parsed all N-1 previous ones: O(n^2) total work per run. With
+    # runs now going to 500 interactions x 400 runs, that overhead adds up
+    # fast. We still write the full file after every interaction (so a
+    # crash never loses more than the single in-flight interaction - same
+    # durability as before), we just stop paying for the redundant read.
+    run_state["interactions"].append(log_entry)
+
+    run_file = run_state["file"]
     try:
-        with open(run_file, 'r+', encoding='utf-8') as f:
-            data = json.load(f)
-            data["interactions"].append(log_entry)
-            f.seek(0)
-            json.dump(data, f, indent=2)
-            f.truncate()
+        with open(run_file, 'w', encoding='utf-8') as f:
+            json.dump({
+                "run_parameters": run_state["run_parameters"],
+                "interactions": run_state["interactions"],
+            }, f, indent=2)
     except Exception as e:
         print(f"log error [{run_id}]: {e}")
 
@@ -135,21 +163,18 @@ async def init_run(topic: str, condition: str, seed: float):
 
     run_file = f"run_{topic_safe}_{condition}_{current_seed}_{run_id[:8]}.json"
 
-    metadata = {
-        "run_parameters": {
-            "topic": topic,
-            "condition": condition,
-            "seed": current_seed,
-            "run_id": run_id,
-            "model_version": MODEL_NAME,
-            "temperature": LLM_TEMPERATURE,
-            "top_p": LLM_TOP_P
-        },
-        "interactions": []
+    run_parameters = {
+        "topic": topic,
+        "condition": condition,
+        "seed": current_seed,
+        "run_id": run_id,
+        "model_version": MODEL_NAME,
+        "temperature": LLM_TEMPERATURE,
+        "top_p": LLM_TOP_P
     }
 
     with open(run_file, 'w', encoding='utf-8') as f:
-        json.dump(metadata, f, indent=2)
+        json.dump({"run_parameters": run_parameters, "interactions": []}, f, indent=2)
 
     collection_name = f"agent_memories_{run_id.replace('-', '')}"
     memory_collection = chroma_client.get_or_create_collection(name=collection_name)
@@ -159,12 +184,15 @@ async def init_run(topic: str, condition: str, seed: float):
         "seed": current_seed,
         "topic": topic,
         "condition": condition,
+        "run_parameters": run_parameters,
+        "interactions": [],
         "tasks": {},
         "memory_collection": memory_collection,
         "collection_name": collection_name,
         "interaction_count": 0,
     }
 
+    print(f"[init_run] {run_id} started ({run_file}). Active runs in memory: {len(RUNS)}")
     return {"status": "initialized", "file": run_file, "run_id": run_id}
 
 
@@ -178,16 +206,20 @@ async def get_interaction_count(run_id: str):
 
 @app.get("/end_run")
 async def end_run(run_id: str):
+    """Frees this run's in-memory Chroma collection and state. MUST be
+    called by the simulation once a run is done, or memory grows without
+    bound across a long batch (e.g. 400 sequential runs) and will
+    eventually crash the backend process."""
     run_state = RUNS.pop(run_id, None)
     if run_state is not None:
         try:
             chroma_client.delete_collection(name=run_state["collection_name"])
         except Exception:
             pass
+    print(f"[end_run] {run_id} ended. Active runs still in memory: {len(RUNS)}")
     return {"status": "ended"}
 
 
-# External Scoring Function
 async def score_opinion_externally(reply_text: str, topic: str, pole_0: str, pole_1: str, seed: int) -> float:
     scoring_prompt = f"""You are an objective text analyst. Read the following statement about {topic}.
 Statement: "{reply_text}"
@@ -195,22 +227,21 @@ Score the opinion expressed in this statement on a scale from 0.0 ({pole_0}) to 
 If the statement is neutral or unclear, score it 0.5.
 Format strictly as JSON: {{"external_score": score}}"""
 
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.post(OLLAMA_URL, json={
-                "model": MODEL_NAME,
-                "prompt": scoring_prompt,
-                "format": "json",
-                "stream": False,
-                "options": {"temperature": 0.0, "seed": seed} # Forced zero temp for objective scoring
-            }, timeout=60.0)
-            
-            if response.status_code == 200:
-                data = response.json()
-                llm_data = json.loads(data["response"])
-                return float(llm_data.get("external_score", 0.5))
-        except Exception:
-            pass
+    try:
+        response = await http_client.post(OLLAMA_URL, json={
+            "model": MODEL_NAME,
+            "prompt": scoring_prompt,
+            "format": "json",
+            "stream": False,
+            "options": {"temperature": 0.0, "seed": seed}
+        }, timeout=60.0)
+
+        if response.status_code == 200:
+            data = response.json()
+            llm_data = json.loads(data["response"])
+            return float(llm_data.get("external_score", 0.5))
+    except Exception:
+        pass
     return 0.5
 
 
@@ -264,50 +295,48 @@ your current opinion is {current_opinion}. it must stay exactly {current_opinion
 keep your reply under 15 words.
 format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion}}}"""
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(OLLAMA_URL, json={
-                "model": MODEL_NAME,
-                "prompt": system_prompt,
-                "format": "json",
-                "stream": False,
-                "options": {
-                    "temperature": LLM_TEMPERATURE,
-                    "top_p": LLM_TOP_P,
-                    "seed": current_seed
-                }
-            }, timeout=120.0)
+        response = await http_client.post(OLLAMA_URL, json={
+            "model": MODEL_NAME,
+            "prompt": system_prompt,
+            "format": "json",
+            "stream": False,
+            "options": {
+                "temperature": LLM_TEMPERATURE,
+                "top_p": LLM_TOP_P,
+                "seed": current_seed
+            }
+        }, timeout=120.0)
 
-            if response.status_code == 200:
-                data = response.json()
-                llm_data = json.loads(data["response"])
+        if response.status_code == 200:
+            data = response.json()
+            llm_data = json.loads(data["response"])
 
-                reply_text = llm_data.get("reply", "i have nothing to say.")
-                self_reported_opinion = float(llm_data.get("new_opinion", current_opinion))
+            reply_text = llm_data.get("reply", "i have nothing to say.")
+            self_reported_opinion = float(llm_data.get("new_opinion", current_opinion))
 
-                # Track C: Call external scorer (Only if the agent is meant to update opinion, else keep it fixed)
-                if archetype["updates_opinion"]:
-                    external_opinion = await score_opinion_externally(reply_text, topic, pole_0, pole_1, current_seed)
-                else:
-                    external_opinion = current_opinion
-
-                memory_collection.add(
-                    documents=[reply_text],
-                    metadatas=[{"agent_id": agent_id, "partner_id": partner_id, "topic": topic}],
-                    ids=[str(uuid.uuid4())]
-                )
-
-                log_summary = past_context if has_history else "first meeting"
-                log_to_json(run_id, agent_id, partner_id, current_opinion, self_reported_opinion, external_opinion, log_summary, reply_text, topic, system_prompt)
-
-                run_state["interaction_count"] += 1
-
-                tasks[task_id] = {
-                    "status": "completed",
-                    "reply": reply_text,
-                    "new_opinion": external_opinion # Return external score to GAMA to solve the quantization artifact
-                }
+            if archetype["updates_opinion"]:
+                external_opinion = await score_opinion_externally(reply_text, topic, pole_0, pole_1, current_seed)
             else:
-                tasks[task_id] = {"status": "error"}
+                external_opinion = current_opinion
+
+            memory_collection.add(
+                documents=[reply_text],
+                metadatas=[{"agent_id": agent_id, "partner_id": partner_id, "topic": topic}],
+                ids=[str(uuid.uuid4())]
+            )
+
+            log_summary = past_context if has_history else "first meeting"
+            log_to_json(run_id, agent_id, partner_id, current_opinion, self_reported_opinion, external_opinion, log_summary, reply_text, topic, system_prompt)
+
+            run_state["interaction_count"] += 1
+
+            tasks[task_id] = {
+                "status": "completed",
+                "reply": reply_text,
+                "new_opinion": external_opinion
+            }
+        else:
+            tasks[task_id] = {"status": "error"}
 
     except Exception as e:
         print(f"task error [{run_id}/{task_id}]: {e}")
@@ -316,7 +345,7 @@ format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion
 
 @app.get("/interact")
 async def interact(agent_id: str, current_opinion: float, partner_id: str, background_tasks: BackgroundTasks,
-                   run_id: str, role: str = "citizen", topic: str = "low-emission zones"):
+                    run_id: str, role: str = "citizen", topic: str = "low-emission zones"):
 
     run_state = RUNS.get(run_id)
     if run_state is None:
