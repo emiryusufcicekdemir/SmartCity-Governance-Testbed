@@ -6,6 +6,8 @@ import json
 import uuid
 import os
 import time
+import glob
+from collections import Counter
 from datetime import datetime
 import chromadb
 
@@ -76,24 +78,73 @@ ARCHETYPES = {
     }
 }
 
-# per-run state, nothing shared across concurrent runs
 chroma_client = chromadb.Client()
 RUNS: dict[str, dict] = {}
 
 # SHARED HTTP CLIENT
-# The previous version opened a brand new httpx.AsyncClient() (new TCP
-# connection) for *every single* LLM call. With 400 runs x ~500
-# interactions x up to 2 LLM calls each, that is up to ~400,000 connection
-# setups/teardowns. A single shared, connection-pooled client removes that
+#A single shared, connection-pooled client removes that
 # overhead entirely and never changes the content of a single prompt or
-# response - it is a pure speed/stability fix.
+# response - it is a pure speed/stability fix
 http_client: httpx.AsyncClient | None = None
+
+# RESUMABLE BATCH ("how many runs does this cell already have?")
+#
+# A cell is one (condition, topic) pair. GAMA passes `target` (runs wanted per
+# cell) to /init_run. If the cell already has `target` finished runs, plus runs
+# currently in progress, the backend answers "skipped" and GAMA ends that
+# simulation immediately. Consequences:
+#   * the same 400-run batch can simply be launched again after ANY crash and
+#     it only produces what is still missing;
+#   * the target can be raised in steps (5 -> 10 -> 15 -> 20) so that every cell
+#     always has the same number of runs, whenever you decide to stop.
+# Finished runs are counted from the run_*.json files at startup (complete =
+# at least TARGET_INTERACTIONS interactions, current log format) and updated
+# whenever /end_run closes a complete run.
+
+TARGET_INTERACTIONS = 500   # must match `until:` in the .gaml
+
+# Opinion update used in the simulation. The agent's OWN reported opinion (clamped to 0..1) is fed
+# back to GAMA, the same method as the 30-run congress campaign. An online external scorer was tried
+# (Llama 3.2 3B, separate call) and discarded: it returned exactly 0.5 for 99% of interactions, even
+# for clearly one-sided statements, which erased every opinion after one interaction. External scoring
+# is therefore done OFFLINE on the logged replies, never inside the simulation.
+# Runs are marked with this value in run_parameters["scoring_mode"]; only such runs count as valid.
+SCORING_MODE = "self_report_feedback_v1"
+ACTIVE_WINDOW_S = 900       # a run with no activity for 15 min no longer counts as "in progress"
+COMPLETED: Counter = Counter()
+
+
+def cell_key(condition: str, topic: str):
+    return (condition, topic.strip().lower().replace("_", " "))
+
+
+def count_existing_runs() -> Counter:
+    counts = Counter()
+    for path in glob.glob("run_*.json"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        inter = data.get("interactions", [])
+        if len(inter) < TARGET_INTERACTIONS:
+            continue
+        meta = data.get("run_parameters", {})
+        if meta.get("scoring_mode") != SCORING_MODE:
+            continue  # run from an older design / log format / the discarded external-scorer design
+        counts[cell_key(meta.get("condition", ""), meta.get("topic", ""))] += 1
+    return counts
 
 
 @app.on_event("startup")
 async def _startup():
     global http_client
     http_client = httpx.AsyncClient(timeout=120.0)
+    COMPLETED.clear()
+    COMPLETED.update(count_existing_runs())
+    print(f"[startup] finished runs found on disk: {sum(COMPLETED.values())}")
+    for (cond, topic), n in sorted(COMPLETED.items()):
+        print(f"[startup]   {cond:<17} {topic:<52} {n}")
 
 
 @app.on_event("shutdown")
@@ -109,7 +160,7 @@ def analyze_sentiment(text: str) -> float:
         return 0.0
 
 
-def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion, external_opinion, past_context, reply_message, topic, system_prompt):
+def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion, new_opinion, past_context, reply_message, topic, system_prompt):
     run_state = RUNS.get(run_id)
     if run_state is None:
         return
@@ -123,9 +174,9 @@ def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion
         "partner_id": partner_id,
         "opinion_shift": {
             "old_score": old_opinion,
-            "self_reported_score": self_reported_opinion,
-            "external_score": external_opinion,
-            "difference": round(external_opinion - old_opinion, 4)
+            "self_reported_score": self_reported_opinion,   # raw value the agent wrote
+            "new_score": new_opinion,                        # value fed back to the simulation (clamped)
+            "difference": round(new_opinion - old_opinion, 4)
         },
         "sentiment_polarity": round(sentiment_score, 4),
         "memory_context": past_context,
@@ -135,7 +186,7 @@ def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion
 
     # Keep the growing interaction list in memory (run_state["interactions"])
     # instead of re-reading the whole file from disk on every single call.
-    # The old version did a full read -> parse -> append -> rewrite for
+    
     # EVERY interaction, which means the Nth interaction of a run re-read
     # and re-parsed all N-1 previous ones: O(n^2) total work per run. With
     # runs now going to 500 interactions x 400 runs, that overhead adds up
@@ -144,19 +195,40 @@ def log_to_json(run_id, agent_id, partner_id, old_opinion, self_reported_opinion
     # durability as before), we just stop paying for the redundant read.
     run_state["interactions"].append(log_entry)
 
+    
     run_file = run_state["file"]
+    tmp_file = run_file + ".tmp"   # does not match run_*.json, so it is never analysed
     try:
-        with open(run_file, 'w', encoding='utf-8') as f:
+        with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump({
                 "run_parameters": run_state["run_parameters"],
                 "interactions": run_state["interactions"],
             }, f, indent=2)
+        os.replace(tmp_file, run_file)
     except Exception as e:
         print(f"log error [{run_id}]: {e}")
+        try:
+            os.remove(tmp_file)
+        except OSError:
+            pass
 
 
 @app.get("/init_run")
-async def init_run(topic: str, condition: str, seed: float):
+async def init_run(topic: str, condition: str, seed: float, target: int = 0):
+    # target <= 0 disables skipping (GUI runs, manual tests)
+    if target > 0:
+        key = cell_key(condition, topic)
+        now = time.time()
+        active = sum(
+            1 for r in RUNS.values()
+            if cell_key(r["condition"], r["topic"]) == key
+            and now - r["last_activity"] < ACTIVE_WINDOW_S
+        )
+        done = COMPLETED[key]
+        if done + active >= target:
+            print(f"[init_run] SKIP {key}: finished={done} in-progress={active} target={target}")
+            return {"status": "skipped", "done": done, "active": active, "target": target}
+
     run_id = str(uuid.uuid4())
     current_seed = int(seed * 1000000) if seed < 1.0 else int(seed)
     topic_safe = topic.replace(" ", "_").lower()
@@ -170,7 +242,8 @@ async def init_run(topic: str, condition: str, seed: float):
         "run_id": run_id,
         "model_version": MODEL_NAME,
         "temperature": LLM_TEMPERATURE,
-        "top_p": LLM_TOP_P
+        "top_p": LLM_TOP_P,
+        "scoring_mode": SCORING_MODE
     }
 
     with open(run_file, 'w', encoding='utf-8') as f:
@@ -190,6 +263,7 @@ async def init_run(topic: str, condition: str, seed: float):
         "memory_collection": memory_collection,
         "collection_name": collection_name,
         "interaction_count": 0,
+        "last_activity": time.time(),
     }
 
     print(f"[init_run] {run_id} started ({run_file}). Active runs in memory: {len(RUNS)}")
@@ -197,11 +271,17 @@ async def init_run(topic: str, condition: str, seed: float):
 
 
 @app.get("/interaction_count")
-async def get_interaction_count(run_id: str):
+async def get_interaction_count(run_id: str, reset: int = 0):
     run_state = RUNS.get(run_id)
     if run_state is None:
         raise HTTPException(status_code=404, detail="unknown run_id")
-    return {"count": run_state["interaction_count"]}
+    # idle_seconds = real time since this run last completed an interaction.
+    # The .gaml watchdog uses it (GAMA's machine_time is not available in all versions).
+    # reset=1 restarts that clock (used after the watchdog released stuck agents).
+    idle = time.time() - run_state["last_activity"]
+    if reset:
+        run_state["last_activity"] = time.time()
+    return {"count": run_state["interaction_count"], "idle_seconds": idle}
 
 
 @app.get("/end_run")
@@ -212,6 +292,10 @@ async def end_run(run_id: str):
     eventually crash the backend process."""
     run_state = RUNS.pop(run_id, None)
     if run_state is not None:
+        # only a run that reached the target counts as finished; a stalled
+        # (watchdog-ended) run stays out of the count and will be redone
+        if run_state["interaction_count"] >= TARGET_INTERACTIONS:
+            COMPLETED[cell_key(run_state["condition"], run_state["topic"])] += 1
         try:
             chroma_client.delete_collection(name=run_state["collection_name"])
         except Exception:
@@ -220,6 +304,22 @@ async def end_run(run_id: str):
     return {"status": "ended"}
 
 
+@app.get("/cells")
+async def cells():
+    """Progress overview: finished and in-progress runs per (condition, topic)."""
+    now = time.time()
+    out = {}
+    for key, n in COMPLETED.items():
+        out[f"{key[0]} | {key[1]}"] = {"finished": n, "in_progress": 0}
+    for r in RUNS.values():
+        if now - r["last_activity"] < ACTIVE_WINDOW_S:
+            k = cell_key(r["condition"], r["topic"])
+            entry = out.setdefault(f"{k[0]} | {k[1]}", {"finished": 0, "in_progress": 0})
+            entry["in_progress"] += 1
+    return {"total_finished": sum(COMPLETED.values()), "cells": out}
+
+
+# kept only to document the discarded online scorer (see SCORING_MODE above).
 async def score_opinion_externally(reply_text: str, topic: str, pole_0: str, pole_1: str, seed: int) -> float:
     scoring_prompt = f"""You are an objective text analyst. Read the following statement about {topic}.
 Statement: "{reply_text}"
@@ -315,9 +415,11 @@ format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion
             self_reported_opinion = float(llm_data.get("new_opinion", current_opinion))
 
             if archetype["updates_opinion"]:
-                external_opinion = await score_opinion_externally(reply_text, topic, pole_0, pole_1, current_seed)
+                fed_back_opinion = min(1.0, max(0.0, self_reported_opinion))
+                if fed_back_opinion != fed_back_opinion:      # NaN guard
+                    fed_back_opinion = current_opinion
             else:
-                external_opinion = current_opinion
+                fed_back_opinion = current_opinion
 
             memory_collection.add(
                 documents=[reply_text],
@@ -326,14 +428,15 @@ format strictly as json: {{"reply": "your text", "new_opinion": {current_opinion
             )
 
             log_summary = past_context if has_history else "first meeting"
-            log_to_json(run_id, agent_id, partner_id, current_opinion, self_reported_opinion, external_opinion, log_summary, reply_text, topic, system_prompt)
+            log_to_json(run_id, agent_id, partner_id, current_opinion, self_reported_opinion, fed_back_opinion, log_summary, reply_text, topic, system_prompt)
 
             run_state["interaction_count"] += 1
+            run_state["last_activity"] = time.time()
 
             tasks[task_id] = {
                 "status": "completed",
                 "reply": reply_text,
-                "new_opinion": external_opinion
+                "new_opinion": fed_back_opinion
             }
         else:
             tasks[task_id] = {"status": "error"}

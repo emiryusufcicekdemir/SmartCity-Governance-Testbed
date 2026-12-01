@@ -7,4 +7,14 @@ run_*.json
 __pycache__/
 *.pyc
 .DS_Store
-.vscode/
+.vscode/33run/
+archive_181_json_files/
+last_json_files/
+last_runs/
+archive/
+stats_out/
+run_*.json
+*.tmp
+__pycache__/
+.DS_Store
+teshis*.txt

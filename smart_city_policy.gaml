@@ -21,7 +21,7 @@ global {
     list<pair> my_edges;
     graph social_network;
 
-    int max_concurrent_thinking <- 5;
+    int max_concurrent_thinking <- 2;
     int total_completed_interactions <- 0;
 
     string current_run_id <- "";
@@ -30,26 +30,59 @@ global {
     // keeps this run's Chroma memory collection and interaction buffer in
     // RAM forever once the run finishes, because nothing ever told it the
     // run was done. Across a 400-run batch that memory never gets freed
-    // and the backend process (and/or the machine) eventually runs out of
-    // RAM and dies - which is almost certainly what happened at run 43
-    // last time, not a stray keypress.
     bool run_ended <- false;
+
+    // Watchdog state. A run can wedge: if the backend loses the run (restart),
+    // Ollama stops answering, or a task result is lost, the agents that are
+    // "thinking" never get released. Once max_concurrent_thinking agents are
+    // stuck like that no new interaction can start, the interaction counter
+    // freezes below the target and GAMA spins forever (millions of cycles)
+    // The watchdog measures REAL time without a new completed interaction
+    float idle_seconds <- 0.0;   // real seconds without a new interaction, reported by the backend
+    int poll_failures <- 0;
+    int last_progress_count <- 0;
+    int heal_attempts <- 0;
+    bool stalled <- false;
+
+    // Resumable batch. The backend counts finished runs per (condition, topic) cell.
+    // If a cell already has `runs_per_cell_target` finished runs (or that many are in
+    // progress) it answers "skipped" and this simulation ends immediately, so the same
+    // batch can be relaunched after any crash and only does the missing work
+    // Raise the target stepwise (5 -> 10 -> 15 -> 20) to keep every cell balanced
+    // 0 disables skipping (GUI runs)
+    int runs_per_cell_target <- 0;
+    bool skip_run <- false;
+    float stall_timeout_s <- 600.0;   // 10 minutes without any new interaction
 
     init {
 
         string safe_topic <- replace(topic_selection, " ", "_");
-        string request_url <- api_url + "/init_run?topic=" + safe_topic + "&condition=" + simulation_condition + "&seed=" + string(seed);
+        string request_url <- api_url + "/init_run?topic=" + safe_topic + "&condition=" + simulation_condition + "&seed=" + string(seed) + "&target=" + string(runs_per_cell_target);
 
+        skip_run <- false;
         try {
             map<string, unknown> init_response <- json_file(request_url).contents;
-            current_run_id <- string(init_response["run_id"]);
-            write "python backend init: " + string(init_response["file"]) + " (run_id=" + current_run_id + ")";
+            if (string(init_response["status"]) = "skipped") {
+                skip_run <- true;
+                write "SKIP " + simulation_condition + " / " + topic_selection + " (cell already has enough runs)";
+            } else {
+                current_run_id <- string(init_response["run_id"]);
+                write "python backend init: " + string(init_response["file"]) + " (run_id=" + current_run_id + ")";
+            }
         } catch {
-            write "warning: could not connect to api for init_run";
+            // no backend = no data, End this simulation at once instead of running a whole
+            // debate that logs nothing
+            skip_run <- true;
+            write "ERROR: backend unreachable at " + api_url + " - ending this simulation. Is uvicorn running?";
         }
 
         total_completed_interactions <- 0;
         run_ended <- false;
+        stalled <- false;
+        heal_attempts <- 0;
+        last_progress_count <- 0;
+        idle_seconds <- 0.0;
+        poll_failures <- 0;
 
         // 5 urban policy topics
         if (topic_selection = "random from list") {
@@ -133,14 +166,23 @@ global {
         try {
             map<string, unknown> response <- json_file(api_url + "/interaction_count?run_id=" + current_run_id).contents;
             total_completed_interactions <- int(response["count"]);
-        } catch { }
+            idle_seconds <- float(response["idle_seconds"]);
+            poll_failures <- 0;
+        } catch {
+            poll_failures <- poll_failures + 1;
+            if (poll_failures > 50 and not run_ended) {
+                write "WATCHDOG: backend not answering for run_id=" + current_run_id + ". Ending this simulation.";
+                stalled <- true;
+                run_ended <- true;
+            }
+        }
     }
 
     // Fires exactly once per run, the first cycle the target is reached.
     // Tells the backend this run is finished so it can drop the run's
     // Chroma collection and interaction buffer from memory. This is what
     // actually keeps a long batch (e.g. 400 runs) from slowly eating all
-    // available RAM and crashing partway through.
+    // available RAM and crashing partway through
     reflex end_run_on_completion when: (total_completed_interactions >= 500) and not run_ended and (current_run_id != "") {
         run_ended <- true;
         try {
@@ -148,6 +190,35 @@ global {
             write "Target reached (" + string(total_completed_interactions) + " interactions). Backend run state freed, run_id=" + current_run_id;
         } catch {
             write "warning: could not reach /end_run for run_id=" + current_run_id + " - backend memory for this run was not freed.";
+        }
+    }
+
+    // Stall watchdog (checked every 500 cycles)
+    reflex watchdog when: (cycle mod 500 = 0) and (current_run_id != "") and (not run_ended) and (not stalled) {
+        if (idle_seconds > stall_timeout_s) {
+            if (heal_attempts < 1) {
+                heal_attempts <- heal_attempts + 1;
+                write "WATCHDOG: no new interaction for 10 min at " + string(total_completed_interactions) + "/500 (run_id=" + current_run_id + "). Releasing stuck agents.";
+                ask citizen {
+                    is_thinking <- false;
+                    current_task_id <- "";
+                    current_partner <- nil;
+                }
+                idle_seconds <- 0.0;
+                try {
+                    map<string, unknown> r0 <- json_file(api_url + "/interaction_count?run_id=" + current_run_id + "&reset=1").contents;
+                } catch { }
+            } else {
+                write "WATCHDOG: run STALLED at " + string(total_completed_interactions) + "/500 (run_id=" + current_run_id + "). Ending it so the batch can continue.";
+                stalled <- true;
+                run_ended <- true;
+                try {
+                    map<string, unknown> r <- json_file(api_url + "/end_run?run_id=" + current_run_id).contents;
+                } catch { }
+            }
+        } else if (total_completed_interactions > last_progress_count) {
+            last_progress_count <- total_completed_interactions;
+            heal_attempts <- 0;
         }
     }
 }
@@ -306,11 +377,13 @@ experiment RunSim type: gui {
     }
 }
 
+// finished runs is skipped in a few seconds, so relaunching after a crash only does the missing work
 experiment RobustnessCheck type: batch repeat: 20 keep_seed: false
-    until: (total_completed_interactions >= 500) {
+    until: (total_completed_interactions >= 500) or stalled or skip_run {
 
+    parameter "Runs per cell target:" var: runs_per_cell_target <- 10;
     parameter "Number of Agents:" var: number_of_agents <- 50;
-    parameter "Max Concurrent Interactions:" var: max_concurrent_thinking <- 5;
+    parameter "Max Concurrent Interactions:" var: max_concurrent_thinking <- 2;
     parameter "Network Topology:" var: network_topology <- "Scale-Free";
     parameter "Moderator Share:" var: moderator_share <- 0.15;
 
